@@ -52,6 +52,13 @@ A simulation configuration YAML file follows a simple hierarchical layout. The s
     - **duration** *[number | required]* - Duration of the scenario in `time_unit`.
     - **evaluation_resolution** *[number | required]* - Sampling resolution (higher values produce finer time sampling). Controls output resolution; for example, `evaluation_resolution: 24` with `duration: 10` (and `time_unit: DAY`) produces hourly samples over 10 days.
     - **initial_states** *[list | optional]* - List of `{ target, amount }` objects to set initial amounts.
+    - **start_steady_state** *[optional]* - An object of type steadyStateSetup with parameters:
+      - **tolerance** *[number | optional, default=1e-4]* a tolerance on steady state. Sum of squares of derivatives of comparments, identical to Road Runner [approach][steadyState].
+      - **step** *[number | optional, default=10]* rate of time interval increase in search of steady state. Units identical to model assumed.
+      - **exclude_compartments** *[list | optional]* List of named compartments to be excluded from tolerance calculation. Should include excretion compartments, where concentration is not expected to stabilize when steady state is reached
+      - **values** *[list | optional]* a list of objects that set parameters of the model for steady state calculation (e.g. exposure):
+        - **target** *[string | required]* name of parameter
+        - **value** *[number | required]* value of parameter (units identical to units in parameter file assumed)
     - **parameters** *[mapping | optional]* - List of parameter mappings specific for the scenario (overrides model instance parametrisations). For example, the mapping `BW: 75` could be used to set model parameter `BW` to a value of 75 for specific scenarios. Parameters can be specified as fixed values or as probability distributions (see [distribution parameters](#distribution-parameters) below).
     - **n_simulations** *[int | optional, default=1]* - Number of repeated (stochastic) simulation iterations. When greater than 1, the scenario is executed multiple times and distribution-based parameters are freshly sampled each iteration. The output CSV includes an `iteration` column to distinguish runs.
     - **use_distributions** *[bool | optional, default=false]* - Enables sampling from distribution-based parameter definitions. When `true` and `n_simulations > 1`, each iteration samples parameter values from their specified distributions.
@@ -241,3 +248,5 @@ params_df.to_csv('parameters.csv', index=False)
 
 - Requires `libroadrunner` to run SBML simulations, `matplotlib` for plotting, `pandas` for CSV I/O and `pyyaml` for YAML parsing.
 - Large simulations or many instances will write multiple CSV and PNG files. Using `force_recompute=False` to reuse previously generated results, or `force_recompute=True` to regenerate results.
+
+[steadyState]: https://libroadrunner.readthedocs.io/en/latest/steady_state.html
