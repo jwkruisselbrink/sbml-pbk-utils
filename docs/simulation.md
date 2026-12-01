@@ -53,7 +53,7 @@ A simulation configuration YAML file follows a simple hierarchical layout. The s
     - **evaluation_resolution** *[number | required]* - Sampling resolution (higher values produce finer time sampling). Controls output resolution; for example, `evaluation_resolution: 24` with `duration: 10` (and `time_unit: DAY`) produces hourly samples over 10 days.
     - **initial_states** *[list | optional]* - List of `{ target, amount }` objects to set initial amounts.
     - **start_steady_state** *[optional]* - An object of type steadyStateSetup with parameters:
-      - **tolerance** *[number | optional, default=1e-4]* a tolerance on steady state. Sum of squares of derivatives of comparments, identical to Road Runner [approach][steadyState].
+      - **tolerance** *[number | optional, default=1e-5]* a tolerance on steady state. Sum of squares of derivatives of comparments, identical to Road Runner [approach][steadyState].
       - **step** *[number | optional, default=10]* rate of time interval increase in search of steady state. Units identical to model assumed.
       - **exclude_compartments** *[list | optional]* List of named compartments to be excluded from tolerance calculation. Should include excretion compartments, where concentration is not expected to stabilize when steady state is reached
       - **values** *[list | optional]* a list of objects that set parameters of the model for steady state calculation (e.g. exposure):
