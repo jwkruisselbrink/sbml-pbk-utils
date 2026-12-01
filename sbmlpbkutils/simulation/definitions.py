@@ -58,6 +58,21 @@ class InitialState:
     amount: float
 
 @dataclass
+class SteadyStateSetup:
+    """Setup of the steady-state calculation used as initial values for scenario run
+
+    Attributes:
+        values: names and values of parameters assigned to the model (exposure)
+        exclude_compartments: compartments to be excluded when steady state is sought (ie. excretion)
+        tolerance: tolerance when assessing steady state
+        step: time interval extension when steady state is sought
+    """
+    values: List[InitialState] | None = None
+    exclude_compartments: List[str] | None = None
+    tolerance: float=1e-5
+    step: float=10
+
+@dataclass
 class Output:
     """Configuration for an output series to be saved or plotted.
 
@@ -141,6 +156,7 @@ class Scenario:
     n_simulations: int = 1
     use_distributions: bool = False
     molar_mass: float | None = None
+    start_steady_state: SteadyStateSetup | None = None
 
 
 @dataclass
@@ -187,3 +203,4 @@ class EventSpec:
     target: str
     trigger: str
     assignment: str
+
