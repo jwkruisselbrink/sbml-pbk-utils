@@ -29,6 +29,7 @@ from .definitions import (
     DosingEvent,
     DistributionParameter,
     InitialState,
+    SteadyStateSetup,
     Output,
     ReferenceData,
     Scenario,
@@ -125,6 +126,11 @@ def load_config(path: str) -> SimulationConfig:
         initial_states = ([InitialState(**e) for e in s["initial_states"]]
             if "initial_states" in s.keys() else None)
         outputs = [Output(**c) for c in s["outputs"]]
+        ssRaw=s.get('start_steady_state')
+        try:
+            start_steady_state=SteadyStateSetup(**ssRaw)
+        except TypeError:
+            start_steady_state=None
         reference_data = []
         if 'reference_data' in s.keys():
             for r in s['reference_data']:
@@ -149,6 +155,7 @@ def load_config(path: str) -> SimulationConfig:
                 label=s['label'],
                 duration=s['duration'],
                 evaluation_resolution=s['evaluation_resolution'],
+                start_steady_state=start_steady_state,
                 initial_states=initial_states,
                 parameters=parameters,
                 dosing_events=dosing_events,
@@ -294,6 +301,52 @@ def run_scenario(
     time_unit_multiplier = get_model_time_unit_alignment_factor(ls_model, scenario.time_unit)
     amount_unit_multiplier = get_amount_unit_alignment_factor(ls_model, scenario.amount_unit, scenario.molar_mass)
 
+
+    if scenario.start_steady_state is not None:
+        logger.info("- Seting steady state")
+        ids=rr_model.getFloatingSpeciesConcentrationIds()
+        y=[0 for c in ids]
+#start with concentrations of 0
+        rr_model.model.setFloatingSpeciesConcentrations(y)
+        step=float(scenario.start_steady_state.step)
+        values=scenario.start_steady_state.values
+        if values==None:
+            values=[]
+        eps=float(scenario.start_steady_state.tolerance)
+        excludeCompartments=scenario.start_steady_state.exclude_compartments
+        if excludeCompartments==None:
+            excludeCompartments=[]
+        delta=1
+        t=0
+#set (new values only)
+        parIds=rr_model.getGlobalParameterIds()
+        idx=[parIds.index(item['target']) for item in values]
+        vals=[item['value'] for item in values]
+#copy old values
+        oldVals=rr_model.getGlobalParameterValues()
+        oldValsIdx=oldVals[idx]
+        rr_model.model.setGlobalParameterValues(idx,vals)
+#iterate to steady state
+        while delta>eps:
+            res=rr_model.simulate(t,t+step,101)
+            delta=getDerivatives(res,excludeCompartments)
+            t+=step
+#Update the model to steady state
+#Reset excluded (excretion) compartments to 0
+        logger.info(f'Steady state reached at {t}')
+        ec=[f'[Q{x}]' for x in excludeCompartments]
+        ecIdx=[ids.index(c) for c in ec]
+#take the last (-1) value as steady state, drop time component (0)
+        y=res[-1,1:]
+#reset exclude compartments to steady state
+        y[ecIdx]=0
+        #print(rr_model.model.getFloatingSpeciesInitConcentrationIds())
+#set initial concentrations
+        for q in ids:
+            rr_model.setValue(f'init({q})',y[ids.index(q)])
+#reset to old parameter values
+        rr_model.model.setGlobalParameterValues(idx,oldValsIdx)
+        
     # Flag to regenerate model
     regenerate = False
 
@@ -1093,3 +1146,17 @@ def repeated_continuous(
             assignment = "0"
         )
     ]
+
+
+def getDerivatives(runnerResult:np.ndarray,excludeCompartments:list=[])->float:
+    
+    ec=[f'[Q{x}]' for x in excludeCompartments]
+    ec.append('time')
+    s=0
+    t=runnerResult['time']
+    cols=[c for c in runnerResult.colnames if c not in ec]
+    for c in cols:
+        y=runnerResult[c]
+        v=(y[-1]-y[-2])/(t[-1]-t[-2])
+        s+=v*v
+    return s
