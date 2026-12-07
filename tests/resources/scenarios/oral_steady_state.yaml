@@ -1,0 +1,42 @@
+id: oral_steady_state
+label: Oral model steady-state initialization
+model_instances:
+  - id: simple_oral
+    label: simple oral
+    model_path: tests/resources/models/simple_oral/simple_oral.annotated.sbml
+
+scenarios:
+  - id: oral_steady_state
+    label: Oral steady state
+    time_unit: DAY
+    amount_unit: MICROGRAMS
+    duration: 10
+    evaluation_resolution: 24
+    dosing_events:
+      - type: repeated_bolus
+        target: AGut
+        amount: 1
+        time: 0
+        interval: 1
+    start_steady_state:
+      tolerance: 1e-2
+      step: 1
+      exclude_species: ['AUrine']
+      parameters:
+        Ka: 0.05
+    outputs:
+      - id: AGut
+        label: Amount in gut
+        output: AGut
+      - id: ABlood
+        label: Amount in blood
+        output: ABlood
+      - id: ALiver
+        label: Amount in liver
+        output: ALiver
+      - id: ARest
+        label: Amount in rest of body
+        output: ARest
+      - id: AUrine
+        label: Amount excreted
+        output: AUrine

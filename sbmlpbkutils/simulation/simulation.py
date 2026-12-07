@@ -54,6 +54,15 @@ def _parse_param_value(value) -> float | DistributionParameter:
     raise TypeError(f"Unexpected parameter type: {type(value).__name__}")
 
 
+def _parse_parameters(
+    raw_params: dict | None,
+) -> Dict[str, float | DistributionParameter] | None:
+    """Parse a mapping of raw YAML parameter definitions."""
+    if not raw_params:
+        return None
+    return {key: _parse_param_value(value) for key, value in raw_params.items()}
+
+
 def _parse_stan_distribution(dist_str: str) -> DistributionParameter:
     """Parse a Stan-notation distribution string.
 
@@ -126,11 +135,13 @@ def load_config(path: str) -> SimulationConfig:
         initial_states = ([InitialState(**e) for e in s["initial_states"]]
             if "initial_states" in s.keys() else None)
         outputs = [Output(**c) for c in s["outputs"]]
-        ssRaw=s.get('start_steady_state')
-        try:
-            start_steady_state=SteadyStateSetup(**ssRaw)
-        except TypeError:
-            start_steady_state=None
+        ss_raw = s.get("start_steady_state")
+        if ss_raw is not None:
+            ss_raw = {
+                **ss_raw,
+                "parameters": _parse_parameters(ss_raw.get("parameters")),
+            }
+        start_steady_state = SteadyStateSetup(**ss_raw) if ss_raw is not None else None
         reference_data = []
         if 'reference_data' in s.keys():
             for r in s['reference_data']:
@@ -144,10 +155,7 @@ def load_config(path: str) -> SimulationConfig:
                 )
                 reference_data.append(reference_series)
 
-        raw_params = s['parameters'] if 'parameters' in s.keys() else None
-        parameters = None
-        if raw_params:
-            parameters = {k: _parse_param_value(v) for k, v in raw_params.items()}
+        parameters = _parse_parameters(s.get("parameters"))
 
         scenarios.append(
             Scenario(
@@ -192,6 +200,39 @@ def _sample_parameter(
         return param_def.value
     else:
         raise ValueError(f"Unknown distribution: {param_def.distribution}")
+
+
+def _apply_parameters(
+    model: rr.RoadRunner,
+    parameters: Dict[str, float | DistributionParameter],
+    target_mappings: Dict[str, str | None] | None,
+    use_stochastic: bool,
+    rng: np.random.Generator,
+) -> None:
+    """Apply configured parameter values as model initial values."""
+    for param, value in parameters.items():
+        if isinstance(value, DistributionParameter):
+            if use_stochastic:
+                value = _sample_parameter(value, rng)
+            else:
+                if value.value is None:
+                    raise ValueError(
+                        f"Distribution parameter '{param}' has no 'value' field. "
+                        "Set a fixed 'value' for deterministic mode, or enable "
+                        "distribution sampling (use_distributions=True) with "
+                        "n_simulations > 1."
+                    )
+                value = value.value
+
+        if target_mappings is not None and param in target_mappings:
+            target = target_mappings[param]
+            if target is None:
+                continue
+        else:
+            target = param
+
+        model.model.setValue(f"init({target})", value)
+    model.resetAll()
 
 
 def run_config(
@@ -301,53 +342,11 @@ def run_scenario(
     time_unit_multiplier = get_model_time_unit_alignment_factor(ls_model, scenario.time_unit)
     amount_unit_multiplier = get_amount_unit_alignment_factor(ls_model, scenario.amount_unit, scenario.molar_mass)
 
+    logger.debug("- Time unit multiplier: %s", time_unit_multiplier)
+    logger.debug("- Amount unit multiplier: %s", amount_unit_multiplier)
+
     # Flag to regenerate model
     regenerate = False
-    if scenario.start_steady_state is not None:
-        logger.info("- Seting steady state")
-        ids=rr_model.getFloatingSpeciesConcentrationIds()
-        y=[0 for c in ids]
-#start with concentrations of 0
-        rr_model.model.setFloatingSpeciesConcentrations(y)
-        step=float(scenario.start_steady_state.step)
-        values=scenario.start_steady_state.values
-        if values==None:
-            values=[]
-        eps=float(scenario.start_steady_state.tolerance)
-        excludeCompartments=scenario.start_steady_state.exclude_compartments
-        if excludeCompartments==None:
-            excludeCompartments=[]
-        delta=1
-        t=0
-#set (new values only)
-        parIds=rr_model.getGlobalParameterIds()
-        idx=[parIds.index(item['target']) for item in values]
-        vals=[item['value'] for item in values]
-#copy old values
-        oldVals=rr_model.getGlobalParameterValues()
-        oldValsIdx=oldVals[idx]
-        rr_model.model.setGlobalParameterValues(idx,vals)
-#iterate to steady state
-        while delta>eps:
-            res=rr_model.simulate(t,t+step,101)
-            delta=getDerivatives(res,excludeCompartments)
-            t+=step
-#Update the model to steady state
-#Reset excluded (excretion) compartments to 0
-        logger.info(f'Steady state reached at {t}')
-        ec=[f'[Q{x}]' for x in excludeCompartments]
-        ecIdx=[ids.index(c) for c in ec]
-#take the last (-1) value as steady state, drop time component (0)
-        y=res[-1,1:]
-#reset exclude compartments to steady state
-        y[ecIdx]=0
-        #print(rr_model.model.getFloatingSpeciesInitConcentrationIds())
-#set initial concentrations
-        for q in ids:
-            rr_model.setValue(f'init({q})',y[ids.index(q)])
-#reset to old parameter values
-        rr_model.model.setGlobalParameterValues(idx,oldValsIdx)
-        
 
     # Set initial amounts according to scenario (persists through reset)
     if scenario.initial_states is not None:
@@ -363,7 +362,6 @@ def run_scenario(
 
     # If the scenario has dosing event definitions (set once, persist through reset)
     if scenario.dosing_events is not None:
-
         # Get events from scenario
         event_specs = create_rr_events(
             scenario.dosing_events,
@@ -402,22 +400,21 @@ def run_scenario(
         else:
             output_selections.append(output.id)
 
+    selections = ['time'] + output_selections
+
     # If required, regenerate model
     if regenerate:
         rr_model.regenerateModel(True, False)
 
+    # Reset all model variables to current initial values
     rr_model.resetAll()
-
-    selections = ['time'] + output_selections
 
     # Determine duration and steps
     duration = int(scenario.duration * time_unit_multiplier)
     evaluation_steps = int(scenario.evaluation_resolution * duration / time_unit_multiplier) + 1
 
-    logger.debug("- Time unit multiplier: %s", time_unit_multiplier)
-    logger.debug("- Amount unit multiplier: %s", amount_unit_multiplier)
-    logger.debug("- Duration: %s", duration)
-    logger.debug("- Steps: %s", evaluation_steps)
+    logger.info("- Duration: %s", duration)
+    logger.info("- Steps: %s", evaluation_steps)
 
     n_sim = scenario.n_simulations
     use_stochastic = scenario.use_distributions and n_sim > 1
@@ -440,33 +437,92 @@ def run_scenario(
 
         # Apply scenario parameters
         if scenario.parameters:
-            for param, value in scenario.parameters.items():
-                if isinstance(value, DistributionParameter):
-                    if use_stochastic:
-                        value = _sample_parameter(value, rng)
-                    else:
-                        if value.value is None:
-                            raise ValueError(
-                                f"Distribution parameter '{param}' has no 'value' field. "
-                                "Set a fixed 'value' for deterministic mode, or enable "
-                                "distribution sampling (use_distributions=True) with "
-                                "n_simulations > 1."
-                            )
-                        value = value.value
-                if instance.target_mappings is not None and param in instance.target_mappings.keys():
-                    target = instance.target_mappings[param]
-                    if target is None:
-                        continue
-                else:
-                    target = param
+            _apply_parameters(
+                rr_model,
+                scenario.parameters,
+                instance.target_mappings,
+                use_stochastic,
+                rng,
+            )
 
-                # Set initial value of the parameter
-                rr_model.model.setValue(f'init({target})', value)
-                #rr_model[target] = value
-            rr_model.resetAll()
+        # Start time
+        t = 0
+
+        # Results
+        results = None
+
+        # Run to steady state
+        if scenario.start_steady_state is not None:
+            logger.info("- Setting steady state")
+
+            step = float(scenario.start_steady_state.step)
+            if scenario.start_steady_state.parameters:
+                _apply_parameters(
+                    rr_model,
+                    scenario.start_steady_state.parameters,
+                    instance.target_mappings,
+                    use_stochastic,
+                    rng,
+                )
+            epsilon = float(scenario.start_steady_state.tolerance)
+            exclude_species = scenario.start_steady_state.exclude_species
+            exclude_species = exclude_species if exclude_species else []
+            steady_state_species = steady_state_species = [
+                s for s in rr_model.model.getFloatingSpeciesIds()
+                if s not in exclude_species
+            ]
+
+            interval_duration = int(step * time_unit_multiplier)
+            if interval_duration <= 0:
+                raise ValueError(
+                    "steady-state step must be at least one model time unit"
+                )
+            interval_evaluation_steps = int(scenario.evaluation_resolution * interval_duration / time_unit_multiplier) + 1
+            logger.info("- Interval duration: %s", interval_duration)
+            logger.info("- Interval evaluation steps: %s", interval_evaluation_steps)
+            logger.info("- Steady state species: %s", steady_state_species)
+            max_duration = (
+                scenario.start_steady_state.max_duration * time_unit_multiplier
+                if scenario.start_steady_state.max_duration is not None
+                else duration * 10
+            )
+
+            # Iterate to steady state
+            is_steady_state = False
+            while not is_steady_state:
+                if t > max_duration:
+                    raise RuntimeError(
+                        f"Steady state was not reached within {max_duration} "
+                        f"model time units for scenario '{scenario.id}' "
+                        f"(current time: {t})."
+                    )
+                chunk = rr_model.simulate(t, t + interval_duration, interval_evaluation_steps, selections)
+                results = chunk if results is None else np.concatenate((results, chunk[1:]), axis=0)
+                is_steady_state = check_steady_state(
+                    results,
+                    epsilon,
+                    selections = steady_state_species,
+                    window = interval_duration,
+                )
+                t += interval_duration
+
+            logger.info(f'- Steady state reached at t={t}')
+
+            # Get steady state amounts
+            species_ids = rr_model.model.getFloatingSpeciesIds()
+            species_amounts = rr_model.model.getFloatingSpeciesAmounts().copy()
+            for species in exclude_species:
+                species_amounts[species_ids.index(species)] = 0
+
+            #rr_model.resetAll()
+
+            # Update the model to steady state
+            #for species, amount in zip(species_ids, species_amounts):
+            #    rr_model.setInitAmount(species, amount)
 
         # Simulate
-        results = rr_model.simulate(0, duration, evaluation_steps, selections)
+        chunk = rr_model.simulate(t, t + duration, evaluation_steps, selections)
+        results = chunk if results is None else np.concatenate((results, chunk[1:]), axis=0)
         df = pd.DataFrame(results, columns=selections)
         df['time'] = df['time'].apply(lambda v: v / time_unit_multiplier)
         for col in output_selections:
@@ -1146,16 +1202,48 @@ def repeated_continuous(
         )
     ]
 
+def check_steady_state(
+    result: np.ndarray,
+    eps: float,
+    selections: list[str],
+    window: int = 100,
+) -> bool:
+    """Check for steady state for the selected species as the relative mean
+    drift across the two most recent sample windows.
 
-def getDerivatives(runnerResult:np.ndarray,excludeCompartments:list=[])->float:
-    
-    ec=[f'[Q{x}]' for x in excludeCompartments]
-    ec.append('time')
-    s=0
-    t=runnerResult['time']
-    cols=[c for c in runnerResult.colnames if c not in ec]
-    for c in cols:
-        y=runnerResult[c]
-        v=(y[-1]-y[-2])/(t[-1]-t[-2])
-        s+=v*v
-    return s
+    Parameters
+    ----------
+        result: Simulation output, with time in the first column.
+        eps: Maximum allowed relative difference between window means.
+        selections: Names of the columns to check, in their result order.
+        window: Number of records in each window.
+
+    Returns
+    -------
+        False if fewer than two windows of samples are available or if the
+        mean drift of a species, divided by the greater of the absolute current
+        mean and 1e-12, exceeds ``eps``; otherwise True.
+    """
+    if len(result) < 2 * window:
+        return False
+
+    for i in range(len(selections)):
+        col = i + 1
+
+        # Last 2 windows, counting backward from the end
+        previous = result[-2 * window:-window, col]
+        current = result[-window:, col]
+
+        # Mean drift between consecutive windows
+        mean_previous = np.mean(previous)
+        mean_current = np.mean(current)
+        drift = abs(mean_current - mean_previous)
+
+        # Relative scaling
+        scale = max(abs(mean_current), 1e-12)
+
+        # If drift divided by scale larger than epsilon, then no convergence
+        if drift / scale > eps:
+            return False
+
+    return True

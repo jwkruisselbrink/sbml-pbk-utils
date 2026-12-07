@@ -2,20 +2,26 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
+import roadrunner as rr
+import yaml
 
-from tests.conf import TEST_MODELS_PATH
+from tests.conf import TEST_MODELS_PATH, TEST_SCENARIOS_PATH
 from sbmlpbkutils.simulation.definitions import (
+    DistributionParameter,
     DosingEvent,
     EventSpec,
     InitialState,
     ModelInstance,
     Output,
     Scenario,
+    SteadyStateSetup,
 )
 from sbmlpbkutils.simulation.units import AmountUnit, TimeUnit
 from sbmlpbkutils.simulation.simulation import (
+    load_config,
     run_scenario,
     repeated_continuous,
     events_single_bolus,
@@ -444,6 +450,230 @@ class ScenarioInitialStateTests(unittest.TestCase):
             results = pd.read_csv(out_file)
 
         self.assertAlmostEqual(results["ALiver"].iloc[0], initial_amount)
+
+
+class SteadyStateScenarioTests(unittest.TestCase):
+
+    def test_loads_steady_state_parameters_like_scenario_parameters(self):
+        # Steady-state parameters use the same fixed and distribution forms
+        # as scenario parameters.
+        source = os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml")
+        with open(source, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        data["scenarios"][0]["start_steady_state"]["parameters"] = {
+            "Ka": 0.05,
+            "BW": {"distribution": "constant", "value": 70},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "config.yaml")
+            with open(config_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f)
+            setup = load_config(config_path).scenarios[0].start_steady_state
+
+        self.assertEqual(setup.parameters["Ka"], 0.05)
+        self.assertEqual(
+            setup.parameters["BW"],
+            DistributionParameter(distribution="constant", value=70),
+        )
+
+    def test_configured_max_duration_uses_scenario_time_units(self):
+        # The configured limit is converted to model units, and search
+        # proceeds by full steps.
+        source = os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml")
+        with open(source, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        data["scenarios"][0]["duration"] = 1
+        data["scenarios"][0]["start_steady_state"]["max_duration"] = 1.5
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "config.yaml")
+            with open(config_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f)
+            config = load_config(config_path)
+            instance = config.model_instances[0]
+            scenario = config.scenarios[0]
+            self.assertEqual(scenario.start_steady_state.max_duration, 1.5)
+            with patch(
+                "sbmlpbkutils.simulation.simulation.check_steady_state",
+                return_value=False,
+            ) as check:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"within 36\.0 model time units.*current time: 48",
+                ):
+                    run_scenario(
+                        instance, scenario, os.path.join(tmp, "out.csv"),
+                        True, logging.getLogger(),
+                    )
+            self.assertEqual(check.call_count, 2)
+
+    def test_default_max_duration_and_full_interval_at_limit(self):
+        # Without a limit, the search defaults to ten scenario durations
+        # and completes its last interval.
+        config = load_config(os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml"))
+        scenario = config.scenarios[0]
+        scenario.duration = 1
+        self.assertIsNone(scenario.start_steady_state.max_duration)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch(
+                "sbmlpbkutils.simulation.simulation.check_steady_state",
+                return_value=False,
+            ) as check:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"within 240 model time units.*current time: 264",
+                ):
+                    run_scenario(
+                        config.model_instances[0], scenario, os.path.join(tmp, "out.csv"),
+                        True, logging.getLogger(),
+                    )
+            self.assertEqual(check.call_count, 11)
+
+    def test_convergence_in_full_interval_at_limit_succeeds(self):
+        # Convergence in a full interval succeeds even when that interval
+        # passes the configured limit.
+        config = load_config(os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml"))
+        scenario = config.scenarios[0]
+        scenario.start_steady_state.max_duration = 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "out.csv")
+            with patch(
+                "sbmlpbkutils.simulation.simulation.check_steady_state",
+                side_effect=[False, True],
+            ) as check:
+                run_scenario(config.model_instances[0], scenario, out_file, True, logging.getLogger())
+
+        self.assertEqual(check.call_count, 2)
+        # The second full interval reaches 2 days, beyond the 1-day limit.
+        self.assertEqual(check.call_args_list[1].args[0][-1, 0], 48)
+
+    def test_max_duration_must_be_positive_and_finite(self):
+        # Reject zero, negative, non-finite, boolean, and non-numeric limits.
+        for value in (0, -1, float("nan"), float("inf"), True, "2"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "max_duration"):
+                    SteadyStateSetup(max_duration=value)
+
+    def test_invalid_max_duration_in_yaml_is_not_silently_ignored(self):
+        # Invalid YAML values must fail during config loading rather than be ignored.
+        source = os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml")
+        with open(source, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        data["scenarios"][0]["start_steady_state"]["max_duration"] = "invalid"
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "config.yaml")
+            with open(config_path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f)
+            with self.assertRaisesRegex(ValueError, "max_duration"):
+                load_config(config_path)
+
+    def test_nonconvergent_search_rejects_zero_model_time_step(self):
+        # A step that rounds below one model time unit cannot advance the search.
+        config = load_config(os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml"))
+        config.scenarios[0].start_steady_state.step = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "steady-state step"):
+                run_scenario(
+                    config.model_instances[0], config.scenarios[0],
+                    os.path.join(tmp, "out.csv"), True, logging.getLogger(),
+                )
+
+    def test_raises_when_steady_state_is_not_reached_within_max_duration(self):
+        # A search that never converges raises once its maximum duration is exceeded.
+        model_path = os.path.join(
+            TEST_MODELS_PATH, "simple_oral", "simple_oral.annotated.sbml"
+        )
+        instance = ModelInstance(id="oral", label="oral", model_path=model_path)
+        scenario = Scenario(
+            id="steady_state_timeout",
+            label="steady state timeout",
+            duration=1,
+            evaluation_resolution=24,
+            initial_states=None,
+            parameters=None,
+            dosing_events=None,
+            outputs=[
+                Output(id=name, output=name)
+                for name in ("AGut", "ABlood", "ALiver", "ARest", "AUrine")
+            ],
+            reference_data=None,
+            time_unit=TimeUnit.HOUR,
+            amount_unit=AmountUnit.MICROGRAMS,
+            start_steady_state=SteadyStateSetup(tolerance=-1.0, step=10),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "steady_state_timeout.csv")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Steady state was not reached within 10 model time units "
+                "for scenario 'steady_state_timeout'",
+            ):
+                run_scenario(instance, scenario, out_file, True, logging.getLogger())
+
+    def test_initialization_uses_species_amounts_not_output_order(self):
+        # Compare against a reference to ensure species state is not indexed
+        # by output order.
+        model_path = os.path.join(
+            TEST_MODELS_PATH, "simple_oral", "simple_oral.annotated.sbml"
+        )
+        instance = ModelInstance(id="oral", label="oral", model_path=model_path)
+        scenario = Scenario(
+            id="steady_state",
+            label="steady state",
+            duration=1,
+            evaluation_resolution=24,
+            initial_states=[InitialState(target="AGut", amount=100.0)],
+            parameters=None,
+            dosing_events=None,
+            outputs=[Output(id=name, output=name) for name in ("AUrine", "AGut", "ABlood")],
+            reference_data=None,
+            time_unit=TimeUnit.DAY,
+            amount_unit=AmountUnit.MICROGRAMS,
+            start_steady_state=SteadyStateSetup(
+                tolerance=100.0, step=1, exclude_species=["AUrine"]
+            ),
+        )
+        reference = rr.RoadRunner(model_path)
+        reference.setInitAmount("AGut", 100.0)
+        reference.simulate(0, 24, 25, ["time", "AUrine", "AGut", "ABlood"])
+        reference.model.setValue("AUrine", 0.0)
+        expected = reference.simulate(1, 25, 25, ["time", "AUrine", "AGut", "ABlood"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "oral_steady_state.csv")
+            run_scenario(instance, scenario, out_file, True, logging.getLogger())
+            results = pd.read_csv(out_file)
+
+        for name in ("AUrine", "AGut", "ABlood"):
+            self.assertAlmostEqual(results[name].iloc[0], expected[name][0], delta=1e-4)
+            self.assertAlmostEqual(results[name].iloc[-1], expected[name][-1], delta=1e-4)
+
+    def test_oral_model_starts_at_steady_state(self):
+        # The steady-state fixture expects zero amounts for every recorded species.
+        config = load_config(
+            os.path.join(TEST_SCENARIOS_PATH, "oral_steady_state.yaml")
+        )
+        instance = config.model_instances[0]
+        scenario = config.scenarios[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "oral_steady_state.csv")
+            run_scenario(instance, scenario, out_file, True, logging.getLogger())
+            results = pd.read_csv(out_file)
+
+        self.assertEqual(
+            results[["AGut", "ABlood", "ALiver", "ARest", "AUrine"]]
+            .iloc[0]
+            .tolist(),
+            [0.0] * 5,
+        )
+        self.assertTrue(
+            (results[["AGut", "ABlood", "ALiver", "ARest", "AUrine"]] == 0).all().all()
+        )
 
 
 class ScenarioDosingTests(unittest.TestCase):

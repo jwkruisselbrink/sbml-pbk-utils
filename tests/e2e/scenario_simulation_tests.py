@@ -20,7 +20,8 @@ class ScenarioSimulationTests(unittest.TestCase):
         ("liver.yaml"),
         ("oral.yaml"),
         ("custom_outputs.yaml"),
-        ("distribution.yaml")
+        ("distribution.yaml"),
+        ("oral_steady_state.yaml")
     ])
     def test_simulation_scenarios(self, filename):
         # Get file path from filename

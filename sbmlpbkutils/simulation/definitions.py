@@ -7,6 +7,7 @@ scenarios.
 
 from enum import Enum
 from dataclasses import dataclass, field
+import math
 from typing import Dict, List
 
 from .units import (
@@ -62,15 +63,27 @@ class SteadyStateSetup:
     """Setup of the steady-state calculation used as initial values for scenario run
 
     Attributes:
-        values: names and values of parameters assigned to the model (exposure)
-        exclude_compartments: compartments to be excluded when steady state is sought (ie. excretion)
+        parameters: parameter values assigned to the model during the steady-state calculation
+        exclude_species: compartments to be excluded when steady state is sought (ie. excretion)
         tolerance: tolerance when assessing steady state
-        step: time interval extension when steady state is sought
+        step: time interval extension in scenario time units
+        max_duration: maximum search duration in scenario time units, or None
+            to use ten times the scenario duration
     """
-    values: List[InitialState] | None = None
-    exclude_compartments: List[str] | None = None
+    parameters: "Dict[str, float | DistributionParameter] | None" = None
+    exclude_species: List[str] | None = None
     tolerance: float=1e-5
     step: float=10
+    max_duration: float | None = None
+
+    def __post_init__(self):
+        if self.max_duration is not None and (
+            isinstance(self.max_duration, bool)
+            or not isinstance(self.max_duration, (int, float))
+            or not math.isfinite(self.max_duration)
+            or self.max_duration <= 0
+        ):
+            raise ValueError("steady-state max_duration must be a positive finite number")
 
 @dataclass
 class Output:
@@ -203,4 +216,3 @@ class EventSpec:
     target: str
     trigger: str
     assignment: str
-
