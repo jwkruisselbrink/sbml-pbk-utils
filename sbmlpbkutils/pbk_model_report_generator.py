@@ -7,13 +7,12 @@ mathematical expressions. Math can be rendered as plain text or LaTeX.
 
 from enum import Enum
 from pathlib import Path
+from .reporting.mathml import astnode_to_latex
 
 import libsbml as ls
 import pandas as pd
-from sbmlutils.report.mathml import astnode_to_latex
 
 from . import NamesDisplay, DiagramCreator, PbkModelInfosExtractor, create_unit_string
-
 
 class RenderMode(Enum):
     """Enumeration of math rendering modes used in report generation.
@@ -605,7 +604,7 @@ class PbkModelReportGenerator:
         if render_mode == RenderMode.TEXT:
             return ls.formulaToString(ast_node).strip()
         if render_mode == RenderMode.LATEX:
-            return astnode_to_latex(ast_node).replace("·", "\\cdot ")
+            return astnode_to_latex(ast_node)
         raise TypeError(f"Unknown render mode type {render_mode}")
 
     @staticmethod

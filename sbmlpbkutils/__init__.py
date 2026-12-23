@@ -40,3 +40,6 @@ from .simulation.simulation import (
     plot_simulation_results,
     compute_statistics,
 )
+from .reporting.mathml import (
+    astnode_to_latex
+)
